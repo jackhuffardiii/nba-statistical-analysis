@@ -1,0 +1,391 @@
+---
+title: "Predicting Wins and Losses using the Four Factors of Basketball Performance"
+author: "Jack Huffard"
+date: "2025-04-22"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+```{r, warning=FALSE, message=FALSE}
+library(randomForest)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(glmnet)
+library(rpart)
+library(class)
+library(caret)
+```
+
+## Abstract
+This project explores whether the "Four Factors" of basketball success, eFG% (effective field goal percentage), TOV% (turnover percentage), ORB (offensive rebound rate), and FTRate (free throws made per field goal attempt), can be used to predict the winner of NBA games. Based on game-level team statistics, we applied three classification models: Logistic Regression, K-Nearest Neighbors (KNN), and Random Forest. The highest prediction accuracy was from the logistic regression (94.1%), followed by KNN (92.5%), and Random Forest (91.4%). Shooting efficiency (eFG%) and opponent eFG% consistently were the most influential variables in all models. These findings reinforce the principles underlying the Four Factors and underscore the importance of shooting efficiency and ball control in determining the outcome of a game. These results are predictive and actionable for analysts, coaches and front-office decision makers.
+
+## [1. Introduction]{.underline}
+
+The objective of this project is to explore how the "Four Factors" of basketball performance (Shooting, Rebounding, Free Throws, and Turnovers) relate to game outcomes, and to develop a model that can predict whether a team will win or lose a game based on these metrics. The central research that this report will focus on is: **Can a team's performance on the Four Factors predict game outcomes in the NBA? And if so, which of the Four Factors are most important in predicting wins or losses?**
+
+This research question is important to me because I recently finished reading Dean Oliver's book "Basketball On Paper" where he identified the key areas of the game that significantly impact a team's offensive production. His framework for analyzing the four factors, using effective field goal percentage, offensive rebounding rate, turnover rate, and free throw rate, offers a quantitative way to analyze a basketball team's performance. After reading his book, I was inspired by his analytical approach and I wanted to test how well these metrics can actually predict wins and losses in a real NBA season. I aim to build a classification model that predicts whether a team will win based on their performance across the Four Factors, while also analyzing which of these metrics has the strongest relationship with winning.
+
+The dataset that we used for this project contains data from each NBA regular season game from 2017 to 2022. It contains 10871 rows and 12 columns. We have information on the matchup, the date of the game, the amount of minutes in the game, and a binary indicator for whether the team won or lost the game. Additionally we have data for the team's performance in that game as well as their opponent's performance. Below is a description of the Four Factors and how they are calculated as these will serve as the features in our models.
+
+Note: Because they are all offensive statistics, we can use the opponents performance on the same factors to evaluate a team's defensive performance.
+
+-   **Effective Field Goal Percentage (eFG%):** Adjusts for the fact that 3 point shots are more valuable than 2 point shots (FGM - Field Goals Made, FGA - Field Goals Attempted, 3PM - Three Pointers Made)$$
+    \text{eFG%} = \frac{\text{FGM} + 0.5 \times \text{3PM}}{\text{FGA}}
+    $$
+
+-   **Offensive Rebound Rate (OREB %)**: Represents the amount of available Offensive Rebounds a team grabs (ORB - \# of Offensive Rebounds, Opponent DRB - \# of Defensive Rebounds the opponent grabs)
+
+    $$
+    \text{OREB%} = \frac{\text{ORB}}{\text{ORB} + \text{Opponent DRB}}
+    $$
+
+-   **Turnover Rate (TOV%):** Estimates the percentage of a team’s possessions that end in a turnover. The 0.44 is an industry standard factor adjusts for the fact that not all free throws represent separate possessions. (FTA - Free Throws Attempted)
+
+$$
+\text{TOV%} = \frac{\text{Turnovers}}{\text{FGA} + 0.44 \times \text{FTA} + \text{Turnovers}}
+$$
+
+-   **Free Throw Rate (FTARate):** Measures how well a team gets to the free throw line and capitalizes on their opportunities there, standardized by Field Goal Attempts. (FTM - Free Throws Made)
+
+$$
+\text{FTARate} = \frac{\text{FTM}}{\text{FGA}}
+$$
+
+## [2. Data Cleaning and Exploratory Data Analysis]{.underline}
+
+### 2.1 Data Cleaning
+
+The data cleaning process for this dataset was relatively short. Upon analysis of the data, there was only one row with missing data. This row was omitted resulting in the final dataset containing 10780 rows. Additionally, to prepare the dataset for modeling, free throw rate and opponent free throw rate were changed from proportions to percentages to match the other features in the dataset. The dataset was then narrowed down to only include the relevant variables: the binary Win/Loss indicator and the eight performance statistics. This resulted in a dataset containing 10780 rows and 9 columns.
+
+```{R}
+#Load in Data
+data <- read.csv("2017-22_complete.csv")
+
+#Remove blank rows
+data <- na.omit(data)
+
+#Convert factors to numeric
+data <- data %>%
+  mutate(across(5:12, ~ suppressWarnings(as.numeric(.x))))
+
+#Scale up FTARate
+data$FTARate <- data$FTARate * 100
+data$OppFTA.Rate <- data$OppFTA.Rate * 100
+
+#Select Columns
+NBA_Data <- data %>%
+  select(`W.L`, 5:12) %>%
+  na.omit() 
+
+NBA_Data_model <- NBA_Data %>% 
+  select(1:9)
+
+NBA_Data_model$W.L <- as.factor(NBA_Data_model$W.L)
+
+Truth <- NBA_Data_model$`W.L`
+```
+
+### 2.2 Exploratory Data Analysis
+
+Before modeling, we conducted some exploratory data analysis to better understand the distribution of the Four Factors and their relationship to Wins and Losses. This step will help identify trends in the data, as well as any outliers that may be present.
+
+```{r}
+#Pivot the table so that we can make one box plot with all the variables
+boxplot_df <- NBA_Data_model %>%
+  pivot_longer(cols = c("eFG.", "FTARate", "TOV.", "OREB.", "OppeFG.", "OppFTA.Rate", "OppTOV.", "OppOREB."), names_to = "Feature", values_to = "Value") 
+
+#Create the Boxplot
+ggplot(boxplot_df, aes(x = Value, y = Feature)) +
+  geom_boxplot(fill = "lightblue") +
+  labs(title = "Figure 1.1: Box Plot of Features", x = "Value", y = "Feature")
+```
+
+Figure 1.1 is a box plot which visualizes the distribution of the eight features we will be using in the models. Notably effective FG% and opponent effective FG% appear to have higher medians than the rest of the features, sporting both low and high outliers. Free throw rate and opponent free throw rate have very wide distributions with several high outliers, this could reflect differences in play style as some teams prioritize getting to the free throw line while others do not. A similar thing can be said for offensive rebound rate, which show wider interquartile ranges (IQR) and outliers on the high end of the distribution, suggesting that some teams specialize in getting offensive rebounds. Lastly, turnover rate and opponent turnover rate show more tightly concentrated IQRs and fewer outliers, implying that teams are generally consistent in limiting turnovers.
+
+```{R}
+#Separate the features from the response variable
+features <- NBA_Data_model %>% select(eFG., FTARate, TOV., OREB., OppTOV., OppOREB., OppFTA.Rate, OppeFG.)
+response <- NBA_Data_model$`W.L`
+
+#Make a feature plot comparing distributions of metrics split by Win/Loss
+p <-featurePlot(x = features,
+            y = response,
+            plot = "box",
+            layout = c(4, 2))
+update(p, main = "Figure 1.2: Distributions of Game Metrics by Win/Loss Outcome")
+```
+
+Figure 1.2 visualizes the distribution of each performance metric, separated by the game's outcome (Win or Loss). Each subplot compares the box plot for the features side by side so that we can explore the general trends in the performance metrics for wins and losses. The figure gives us several important insights. Firstly, effective field goal percentage is notably higher in wins than in losses, and vice versa for opponent field goal percentage. This intuitively makes sense as teams who shoot better and teams that hold their opponents to worse shooting are more likely to win. Secondly, offensive rebounding rate is generally higher in wins, which also makes sense as offensive rebounds result in second chance opportunities to score. Free throw rate seems to be slightly higher in wins than losses, indicating that teams that draw more fouls could see positive outcomes because of it. Turnover percentages don't seem to have large differences between wins and losses potentially suggesting that it may not be helpful in predicting the game outcome.
+
+## [3. Method 1: Logistic Regression]{.underline}
+
+### 3.1 Introduction
+
+In this section, we applied a logistic regression to the data, using the Win Loss binary indicator as the response variable and the eight performance metrics as features. A logistic regression is an appropriate choice in this situation as we are dealing with a binary response variable and we are trying to predict a categorical outcome based on numerical factors. Logistic regression is excellent at binary classification as it directly outputs a probability between 0 and 1 which represents the likelihood of said row belonging to a specific category, in this situation we will be predicting the probability of a win.
+
+### 3.2 Method
+
+The logistic regression model estimates the probability that a team wins a game given the input from the features by using a logistic function to convert the predicted values to a range of [0,1] representing the log odds of a win. In this scenario, a row with a log odds value below .5 is predicted to be a loss, and a row with log odds greater than .5 is categorized as a win.
+
+To ensure the model's validity, and to lessen the potential for over fitting, we chose to use a 10-fold cross validation process. We chose to use a 10-fold CV over a single 80/20 train test split or leave-one-out-cross-validation (LOOCV) because of its use of all the data in both training and test data while also being less computationally expensive. A single train/test split can lead to very high variance as well as the model missing key trends in the data based on how the data is split. Additionally, while LOOCV uses nearly all the data to train the model and tests each row individually, this process can be extremely time consuming. A 10-fold CV is a good balance between being computationally efficient and minimizing variance in the predicted values.
+
+Finally, we refit the model using the entire dataset as training data. We only intend to use this final model to interpret the coefficients and we will use the 10-fold CV model for prediction. While this final model will differ slightly from the model trained using the 10-fold CV, it will help us understand which features matter when predicting wins and losses.
+
+### 3.3 Results
+
+The logistic regression model with the 10-fold CV achieved an overall accuracy of 94.09% across all folds. Below in Table 1.1 is the Confusion Matrix:
+
+```{r, warning=FALSE}
+set.seed(363663)
+#Create tickets and folds for 10-Fold CV
+n <- nrow(NBA_Data_model)
+tickets <- rep(1:10, n)
+folds <- sample(tickets, n, replace = FALSE)
+
+#Create a data frame to store results
+results_log <- data.frame("Pred_log"= rep(NA, n))
+
+#Run a 10-Fold CV for the logistic model
+for (i in 1:10){
+  infold <- which(folds == i)
+  #Train test split 
+  train_data <- NBA_Data_model[-infold, ]
+  test_data <- NBA_Data_model[infold, ]
+  
+  #Train model
+  logistic_NBA <-glm(as.factor(`W.L`) ~ ., data = train_data, family = "binomial")
+  #predict with model on test data
+  probs_log <- predict(logistic_NBA, newdata = test_data, type = "response")
+  #convert probability to prediction
+  preds<- ifelse(probs_log > 0.5, "W", "L")
+  #store results
+  results_log$Pred_log[infold] <- preds
+
+}
+
+#Re-run for entire dataset
+final_model <- glm(as.factor(`W.L`) ~ ., data = NBA_Data_model, family = "binomial")
+
+#Get Accuracy for Logistic Model
+accuracy_log <- mean(results_log$Pred_log == Truth)
+
+```
+
+```{R}
+#Confusion Matrix for Logistic Regression
+knitr::kable(table(Prediction = results_log$Pred_log, Actual = Truth),
+             caption = "Table 1.1: Confusion matrix for logistic regression model")
+```
+
+Our logistic regression correctly predicted 5070 losses and 5073 wins, while only misclassifying 637 games out of the 10780 games in our dataset. This result suggests that the logistic regression model is a strong starting point for predicting the outcome of games using the Four Factors. This model shows a high level of predictive accuracy, potentially meaning that the model is capturing the key factors that differentiate wins from losses.
+
+#### Table 1.2: Coefficients Estimates from Logistic Regression on Entire Dataset
+
+```{R}
+#Format Summary of Model Coefficients without the intercept 
+coefs_log <- summary(final_model)$coefficients[-1, ]
+knitr::kable(coefs_log, digits = 3)
+```
+
+The logistic regression model coefficients as shown in Table 1.2 confirm that shooting, both eFG% and Opponent eFG% are the two most impactful features in predicting wins or losses, with strong and statistically significant positive and negative relationships respectively. This model also suggests that turnover rate and opponent turnover rate are also highly important, while rebounding and free throws had more moderate influences on winning. While this is not the exact model used for our predictions, it is a good representation of the overall trends in the data and it can be helpful in understanding the importance of each feature.
+
+These results directly align with our goals of not only predicting the outcome of the games, but also identifying the keys to team success in the NBA. One of the strengths of this model is its interpretability as the coefficients clearly reflect the direction and strength of each feature's impact on win probability. However, there are some drawbacks to this method as the logistic regression assumes a linear relationship between the features and the log odds, which may oversimplify the complexity present in the game of basketball.
+
+## [4. Method 2: K-Nearest Neighbors]{.underline}
+
+### 4.1 Introduction
+
+In this section, we will apply the K-Nearest Neighbors (KNN) classification algorithm to predict whether a NBA team wins or loses a game based on their game level performance statistics as described previously. Unlike logistic regression, this method looks at the data through a completely different perspective. KNN makes no assumptions about the distribution or the underlying trends in the data and solely makes predictions based on the observations that are most similar to the game we are trying to predict.
+
+The main thesis behind using KNN is that similar games, or at least games with similar statistical profiles, will have similar outcomes and we can use the results of the most similar games to predict for our test observation. By using this KNN algorithm we aim to test if a distance based approach can match or improve upon the predictive ability of a more interpretable, model based approach like logistic regression.
+
+### 4.2 Method
+
+KNN works using four major steps. However, before beginning the algorithm, we must standardize the features ensuring that features on different scales do not disproportionately impact the distance calculations.
+
+First we calculate the Euclidean distance between our new data point and every other observation in our dataset, excluding the Win/Loss column. Since all of our features are numeric, we take the Euclidean distance which provides us a similarity score for each row in our dataset compared to our new observation. Second, we select the number of nearest neighbors (k) that we will consider when making a prediction. Third, we will identify the k amount of observations with the lowest distance from our new observation, which we call the nearest neighbors. Lastly, but most importantly, since our response variable Win/Loss is categorical, we will assign our new observation to the class that shows up most frequently among its k nearest neighbors, essentially a majority voting system.
+
+To apply this algorithm to our data we must consider a range of possible values for K, and then evaluate the model's predictive accuracy for each value of k. Since our response variable is categorical, our value for K must be odd so that we do not end up with ties in our predictions. For example, if we chose K = 10, and 5 games ended in a win and 5 ended in a loss, our model would not know how to classify our new observation. For that reason we test a range of odd numbers from 3 to 41 to find the optimal value of K. To ensure the model's performance, we used the same 10-fold CV as we did earlier in the logistic regression model. After finding the optimal value for K, we created a final KNN model using the best value for k. However, rather than re-evaluating the model on the training data, which would result in an overestimation of our accuracy, we used the resulting accuracy from our cross validation as the model's true accuracy.
+
+### 4.3 Results
+
+#### Table 2.1: Predictive Accuracy for each K
+
+```{r, warning=FALSE}
+set.seed(363663)
+#Isolate and scale features so that we can use KNN
+X <- NBA_Data_model %>% select(-'W.L')
+X_scaled <- scale(X)
+#rebind scaled features
+data_scaled <- data.frame(X_scaled, W.L = NBA_Data_model$W.L)
+
+#Isolate Response Var
+y <- which(colnames(data_scaled) == "W.L")
+
+#Create folds
+n <- nrow(data_scaled)
+tickets <- rep(1:10, length.out = n)
+folds <- sample(tickets, n, replace = FALSE)
+
+#Create DF to store results
+results <- data.frame(K = integer(), Accuracy = numeric())
+
+#Run a for loop to run through all the odd values of K
+for (k in seq(3, 41, 2)) {
+  fold_ks <- c()
+  
+  #10 fold CV
+  for (i in 1:10) {
+    infold <- which(folds == i)
+    #train test split
+    train <- data_scaled[-infold, ]
+    test <- data_scaled[infold, ]
+    
+    #isolate features
+    train_X <- train[, -y]
+    test_X  <- test[, -y]
+    
+    #isolate response
+    train_Y <- train$W.L
+    test_Y <- test$W.L
+    
+    #Predict for test data
+    preds <- knn(train = train_X, test = test_X, cl = train_Y, k = k)
+    
+    #Get and store accuracy
+    acc <- mean(preds == test_Y)
+    fold_ks <- c(fold_ks, acc)
+  }
+  #store results
+  results <- rbind(results, data.frame(K = k, Accuracy = mean(fold_ks)))
+}
+#Table of Results
+knitr::kable(results, digit = 4)
+
+#Find Best K
+best_k <- results$K[which.max(results$Accuracy)]
+accuracy_knn <- max(results$Accuracy)
+
+#Final Model with best value of K
+knn_preds <- knn(train = X_scaled, test = X_scaled, cl = NBA_Data_model$W.L, k = best_k)
+```
+
+```{R}
+#Visualize Table 2.1
+plot(results$K, results$Accuracy, type = 'b', pch = 19,
+     xlab ="Value of K", ylab = "Accuracy",
+     main = "Figure 2.1: K vs. Accuracy for KNN Model")
+abline(v = best_k, col = "red", lty = 2)
+```
+
+Table 2.1 and Figure 2.1 above show our results from the cross validation, showing the accuracy of the model for each value of K. The value of K with the highest predictive accuracy was 39 with an accuracy of 92.5%. As previously stated, this value of K was selected after evaluating the model's performance on all the odd numbers between 3 and 41 using a 10-fold cross validation for each value of K.
+
+While this KNN model is slightly worse at predicting (92.5%) than our first logistic regression model (94.1%), the KNN model still preformed well at prediction. However, unlike the logistic model, KNN doesn't offer any interpretable coefficients or insights into the importance of each feature, simply because it is a completely different approach. Therefore, while the model is accurate, it is less useful for understanding why a prediction was made and which parts of the game are most influential on the outcome. Overall, this KNN model is not as useful as our logistic regression model in answering both parts of our research question, it is worse at predicting and is not interpretable lessening the utility of the model.
+
+## [5. Method 3: Forest]{.underline}
+
+### 5.1 Introduction
+
+For our third and final method, we will be using forest based methods to classify whether an NBA team wins or loses based on their and their opponents performance metrics. We will be testing both a bagged forest and random forest in order to get the best model. Forests are collections of hundreds or thousands of decision trees, these forests improve on individual trees by combining multiple decision trees into a single model in an effort to improve accuracy and limit the variance, resulting in more stable predictions than individual trees.
+
+While logistic regression and KNN offer useful perspectives on the data, both have limitations that forests turn into strengths. Logistic regression and KNN both struggle to deal with data that have nonlinear relationships or when variables interact with each other. Basketball is a fluid game with a significant amount of complexity that may be able to be captured through a forest.
+
+### **5.2 Methods**
+
+As stated above, for this section we will create two distinct forest models, one bagged forest and one random forest and then compare the two. Both Bagged and Random Forests rely on constructing a large number of decision trees and then aggregating their predictions.
+
+A decision tree is a type of predictive model that repeatedly splits the data (called the root) into smaller subsets (called leaves) based on each row's value in a certain column. At each split the model combs through the data and calculates the split that will minimize the error in the resulting leaves. This splitting process continues until some stopping rule is met (ie. a minimum number of rows in each leaf). This process results in a tree-like structure that can be used to classify a new observation by following the splitting rules from root to the final leaf. Since we are using classification trees, the leaves work similarly to KNN where the predicted value of the leaf will be the most frequent value in the leaf.
+
+However, decision trees can have significant amounts of variance. Bagged Forests improve on these simple decision trees by constructing several trees on different bootstrap samples from the data. Bootstrap samples are samples with replacement from the original dataset, meaning the same observation can be selected multiple times. Crucially, each bootstrap sample is the same size as the original dataset. In a bagged forest, each tree is grown individually, testing every possible split for each of the features at every split. The final prediction for a new observation using a bagged forest is the majority vote of its classification across all the trees in the forest.
+
+Random Forests differ slightly from Bagged Forests in that instead of testing every single feature in the split, it only uses a random subset of the features. This introduces a level of randomness to the model, which helps reduce the amount of correlation between the trees. Additionally, since it only calculates the splits for a subset of the features random forests are much faster than bagged forests.
+
+To evaluate the model, we relied on the Out-of-Bag (OOB) Error Rate. Since the forests sample with replacements with the bootstrap sample, a certain amount of rows will not be selected to grow a certain tree. These rows that aren't used to grow individual trees are called Out-of-Bag (OOB) rows and can be used as test data for the trees they weren't included in the training data. By testing the forest on these OOB rows, we can glean an estimate for classification accuracy without the need for the cross validation we used in the logistic and KNN models.
+
+Finally, we evaluated each variable's importance by measuring the decrease in accuracy when a feature's values were randomly permuted. If a variable is highly important to predicting wins or losses, when we permute the column the accuracy of our model should be negatively impacted. This allows us to identify which variables contribute most to the predictive accuracy of our model, and this can be extrapolated to suggest which of the Four Factors are most important to winning.
+
+### 5.3 Results
+
+```{r}
+set.seed (363663)
+#Run Bagged Forest including all features
+bag.NBA <- randomForest(as.factor(`W.L`) ~ ., data = NBA_Data_model, mtry = 8, ntree = 1000, importance = TRUE, compete = FALSE)
+
+#Run Random Forsest w/ square root of features
+rand.NBA <- randomForest(as.factor(`W.L`) ~ ., data = NBA_Data_model, mtry = sqrt(8), ntree = 1000, importance = TRUE, compete = FALSE)
+
+#Get Predictions for OOB Rows 
+oob_bag <- as.factor(bag.NBA$predicted)
+oob_rand <- as.factor(rand.NBA$predicted)
+
+#Confusion Matricies
+cm_bag <- confusionMatrix(oob_bag, NBA_Data_model$`W.L`, positive = "W")
+cm_rand <- confusionMatrix(oob_rand, NBA_Data_model$`W.L`, positive = "W")
+
+#Accuracy
+oob_table <- data.frame(
+  Model = c("Bagged Forest", "Random Forest"),
+  Accuracy = c(cm_bag$overall["Accuracy"], cm_rand$overall["Accuracy"]),
+  OOB_ErrorRate = 1 - c(cm_bag$overall["Accuracy"], cm_rand$overall["Accuracy"])
+)
+```
+
+Both the Bagged Forest and Random Forest show a low OOB error rates and high predictive accuracy, with the Random Forest slightly out preforming the Bagged Forest. As can be seen in Table 3.1, the Random Forest has an OOB accuracy of 91.4% and the Bagged forest is slightly lower at 91% accuracy. Based on these results we chose to use the random forest as our preferred model for this section.
+
+In addition to prediction performance, we also tested variable importance which can help us answer the second piece of our research question surrounding which of the four factors were most important in predicting wins and losses. The results of variable importance are shown in Table 3.2 and Figure 3.1. These results confirm that shooting is by far the most important variable to consider when predicting wins and losses. With importance scores of 541.35 and 543.93, effective FG% and opponent eFG% contributed most to the predictive accuracy of the model indicating that shooting is the largest determinant of game outcome.
+
+Similarly to the logistic regression model, Turnover Rate and Opponent Turnover Rate were also quite important. However, the Random Forest model views Offensive Rebounding Rate and Opponent Offensive Rebounding Rate at a similar level of importance as the turnover rates, whereas the logistic model is less bullish on rebounding. This suggests that behind Shooting, possession based statistics also meaningfully influence the game's outcome, likely because if a team has more possessions then they have more opportunities to shoot and score.
+
+#### Table 3.1: Bagged Forest vs Random Forest
+
+```{R}
+#Print Table 
+knitr::kable(oob_table, digits = 3)
+```
+
+#### Table 3.2: Feature Importance from the Random Forest
+
+```{R}
+#Print Importance Table
+knitr::kable(importance(rand.NBA)[,3],col = "Importance: Decrease in Accuracy")
+```
+
+```{R}
+#Make a bar chart of the importance
+barchart(sort(importance(rand.NBA)[,3]), 
+        xlab = "Percent Increase in OOB Error", 
+        main = "Figure 3.1: Importance")
+```
+
+## [6. Conclusion]{.underline}
+
+The goal of this project was twofold, firstly to create a model to predict whether a team would win or lose a game based on their performance on the Four Factors; shooting, turnovers, rebounding, and free throw shooting. Secondly it was to identify which of these factors was most influential in predicting the outcome of games. Our results across all three methods showed that the four factors in fact could be used to predict game outcome. Additionally across all three methods, logistic regression, KNN, and Random (and Bagged) Forests, effective field goal percentage both for your team and your opponent was by far the biggest predictor of game outcome. These findings reinforce the long held idea that shooting, both offensively and defensively, is the most critical component of success in basketball.
+
+In terms of model performance, as can be seen in table 4.1 below, the logistic regression achieved the highest predictive accuracy at 94.1% followed closely by KNN at 92.5% and Random Forest at 91.4%. Logistic Regression also provided us with interpretable coefficients for each feature, allowing us to see how the model viewed the impact of each factor. The tree based methods that we attempted in section 5 also offered insights into variable importance, and it was interesting to see how the models differed in their views of the importance. Logistic Regression was adamant that Shooting and Turnovers were the most important factors. The Random Forest agreed that shooting was by far the most important, however, it valued rebounding at about the same level as turnovers. Overall, they shared the same consensus ranking: 1. Shooting 2. Turnovers 3. Rebounding 4. Free Throws.
+
+If a model had to be chosen out of the three, we would select the logistic regression for its strong predictive ability for binary response variables like our Win/Loss variable which resulted in high predictive accuracy mixed with good interpretability. KNN, while simple and flexible, lacks the interpretability and the ability to identify influential features that both logistic and random forests provide. A random forest model could be a good alternative to the logistic regression, however in this scenario given its lower accuracy we would prefer the logistic regression.
+
+#### Table 4.1: Model Accuracy Comparison
+
+```{r}
+#Create table to compare accuracy of models
+Comparison_table <- data.frame(
+  Model = c("Logistic Regression", "KNN", "Random Forest"),
+  Accuracy = c(accuracy_log, accuracy_knn, cm_rand$overall["Accuracy"]),
+  ErrorRate = 1 - c(accuracy_log, accuracy_knn, cm_rand$overall["Accuracy"])
+)
+#Print Table
+knitr::kable(Comparison_table, digits = 3)
+```
+
+### Works Cited
+
+NBA Advanced Box Score (Four-Factors). Version 1.0. Retrieved April 7, 2025 from <https://www.kaggle.com/datasets/ahmadiub/nba-advanced-box-score-fourfactors/data>
+
+
